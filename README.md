@@ -8,7 +8,8 @@ A compact maintenance dashboard for snaps published by [`popey`](https://snapcra
 - Retains explicitly configured snaps that are temporarily unpublished.
 - Collapses architecture-specific Store revisions while exposing version variants.
 - Fetches upstream versions from GitHub, Codeberg, and npm.
-- Retries transient API failures with exponential backoff and refuses to deploy broadly degraded Store data.
+- Spaces Snap Store requests at least one second apart across workers, with a shared 30–120 second exponential cooldown after rate limits (longer if requested by `Retry-After`).
+- Retries transient API failures up to five attempts and refuses to deploy broadly degraded Store data.
 - Classifies each snap as:
   - **Current** — stable has reached upstream.
   - **In testing** — candidate, beta, or edge has reached upstream.
