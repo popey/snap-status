@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from http.client import IncompleteRead
 import json
 import math
@@ -12,17 +13,60 @@ from pathlib import Path
 import random
 import re
 from ssl import SSLEOFError
+import sys
 import tempfile
+from threading import Lock
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 
 RISKS = ("stable", "candidate", "beta", "edge")
 USER_AGENT = "snap-status/0.1 (+https://github.com/popey/snap-status)"
 REQUEST_ATTEMPTS = 5
 STORE_WORKERS = 3
+STORE_REQUEST_INTERVAL = 1.0
+
+
+class RequestPacer:
+    """Share request spacing and server cooldowns across collector threads."""
+
+    def __init__(self, interval: float):
+        self.interval = interval
+        self._next_request = 0.0
+        self._lock = Lock()
+
+    def wait(self) -> None:
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                delay = self._next_request - now
+                if delay <= 0:
+                    self._next_request = now + self.interval
+                    return
+            # Recheck after sleeping: another worker may extend the cooldown.
+            time.sleep(delay)
+
+    def defer(self, delay: float) -> None:
+        with self._lock:
+            self._next_request = max(self._next_request, time.monotonic() + delay)
+
+
+STORE_PACER = RequestPacer(STORE_REQUEST_INTERVAL)
+
+
+def retry_after_seconds(value: str | None) -> float:
+    if not value:
+        return 0.0
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            seconds = parsedate_to_datetime(value).timestamp() - time.time()
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+    return max(0.0, seconds) if math.isfinite(seconds) else 0.0
 
 
 def _natural_key(value: str) -> list[tuple[int, Any]]:
@@ -87,22 +131,37 @@ def parse_upstream_payload(provider: str, payload: dict[str, Any]) -> str:
 
 
 def request_json(url: str, headers: dict[str, str] | None = None) -> Any:
+    is_store = urlsplit(url).hostname == "api.snapcraft.io"
     merged = {"User-Agent": USER_AGENT, "Accept": "application/json"}
     if headers:
         merged.update(headers)
     for attempt in range(REQUEST_ATTEMPTS):
+        if is_store:
+            STORE_PACER.wait()
         delay = 2 ** attempt
         try:
             with urlopen(Request(url, headers=merged), timeout=30) as response:
                 return json.load(response)
         except HTTPError as error:
+            retry_after = retry_after_seconds(
+                error.headers.get("Retry-After") if error.headers else None
+            )
+            if is_store and error.code == 429:
+                # A runner can already be rate-limited at the initial lookup.
+                # Pause all workers, including when this request has no retries left.
+                delay = max(min(30 * 2 ** attempt, 120), retry_after)
+                STORE_PACER.defer(delay + random.uniform(0, 0.5))
+                print(
+                    f"Snap Store HTTP 429 (attempt {attempt + 1}/{REQUEST_ATTEMPTS}); "
+                    f"pausing Store requests for {delay:.1f}s",
+                    file=sys.stderr,
+                )
+                if attempt == REQUEST_ATTEMPTS - 1:
+                    raise
+                continue
             if error.code not in {429, 500, 502, 503, 504} or attempt == REQUEST_ATTEMPTS - 1:
                 raise
-            retry_after = error.headers.get("Retry-After") if error.headers else None
-            try:
-                delay = max(0.0, float(retry_after)) if retry_after else 2 ** attempt
-            except ValueError:
-                delay = 2 ** attempt
+            delay = max(delay, retry_after)
         except (URLError, TimeoutError, ConnectionError, IncompleteRead, SSLEOFError):
             # urllib wraps connection/TLS failures in URLError; response reads
             # can also raise timeouts, connection errors, or incomplete reads.

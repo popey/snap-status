@@ -1,20 +1,26 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 from http.client import IncompleteRead
 from pathlib import Path
 import ssl
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 
 from scripts.collect import (
     REQUEST_ATTEMPTS,
+    RequestPacer,
     collapse_channels,
     collect,
     collect_snap,
+    discover_store_snaps,
+    fetch_store_snap,
     merge_inventory,
     parse_upstream_payload,
     request_json,
+    retry_after_seconds,
     tracking_for_entry,
     validate_collection,
 )
@@ -148,6 +154,93 @@ class CollectionFallbackTest(unittest.TestCase):
         })
         self.assertEqual(snap["upstream"]["url"], "https://example.com/source")
         self.assertIsNone(snap["upstream"]["error"])
+
+
+class StorePacingTest(unittest.TestCase):
+    def setUp(self):
+        self.now = 100.0
+        self.enterContext(patch("scripts.collect.time.monotonic", side_effect=lambda: self.now))
+        self.sleep = self.enterContext(patch("scripts.collect.time.sleep", side_effect=self.advance))
+        self.enterContext(patch("scripts.collect.random.uniform", return_value=0))
+        self.pacer = RequestPacer(1.0)
+        self.enterContext(patch("scripts.collect.STORE_PACER", self.pacer))
+        self.urlopen = self.enterContext(patch("scripts.collect.urlopen"))
+        self.response = self.urlopen.return_value
+        self.response.__enter__.return_value.read.return_value = b'{}'
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def test_discovery_and_snap_requests_share_spacing_but_upstreams_do_not(self):
+        discover_store_snaps("example")
+        request_json("https://api.github.com/repos/example/example/releases/latest")
+        self.sleep.assert_not_called()
+        fetch_store_snap("one")
+        fetch_store_snap("two")
+        self.assertEqual(self.now, 102)
+        self.assertEqual([call.args[0] for call in self.sleep.call_args_list], [1, 1])
+
+    def test_cooldown_is_rechecked_and_cannot_be_shortened(self):
+        self.pacer.wait()
+
+        def extend_while_sleeping(seconds):
+            self.advance(seconds)
+            if self.now == 101:
+                self.pacer.defer(30)
+                self.pacer.defer(1)
+
+        self.sleep.side_effect = extend_while_sleeping
+        self.pacer.wait()
+        self.assertEqual(self.now, 131)
+        self.pacer.wait()
+        self.assertEqual(self.now, 132)
+
+    def test_discovery_429_uses_longer_bounded_backoff(self):
+        error = HTTPError("url", 429, "Too Many Requests", {}, None)
+        self.urlopen.side_effect = error
+        with self.assertRaises(HTTPError):
+            discover_store_snaps("example")
+        self.assertEqual(self.urlopen.call_count, REQUEST_ATTEMPTS)
+        self.assertEqual([call.args[0] for call in self.sleep.call_args_list], [30, 60, 120, 120])
+
+        # Even an exhausted request leaves a cooldown for other workers.
+        self.urlopen.side_effect = None
+        fetch_store_snap("next")
+        self.assertEqual(self.sleep.call_args.args[0], 120)
+
+    def test_store_retries_honor_long_retry_after(self):
+        error = HTTPError("url", 429, "Too Many Requests", {"Retry-After": "180"}, None)
+        self.urlopen.side_effect = [error, self.response]
+        discover_store_snaps("example")
+        self.sleep.assert_called_once_with(180)
+
+    def test_transport_retries_also_use_store_pacing(self):
+        self.urlopen.side_effect = [TimeoutError("timeout"), self.response, self.response]
+        discover_store_snaps("example")
+        fetch_store_snap("one")
+        self.assertEqual(self.now, 102)
+
+
+class ConcurrentPacingTest(unittest.TestCase):
+    def test_workers_share_one_request_budget(self):
+        pacer = RequestPacer(0.01)
+        start = time.monotonic()
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            list(pool.map(lambda _: pacer.wait(), range(9)))
+        self.assertGreaterEqual(time.monotonic() - start, 0.08)
+
+
+class RetryAfterTest(unittest.TestCase):
+    @patch("scripts.collect.time.time", return_value=1445412480)
+    def test_seconds_and_http_dates(self, _time):
+        self.assertEqual(retry_after_seconds("180"), 180)
+        self.assertEqual(retry_after_seconds("Wed, 21 Oct 2015 07:31:00 GMT"), 180)
+        self.assertEqual(retry_after_seconds("Wed, 21 Oct 2015 07:27:00 GMT"), 0)
+
+    def test_invalid_values_use_fallback(self):
+        for value in (None, "", "invalid", "-1", "nan", "inf"):
+            with self.subTest(value=value):
+                self.assertEqual(retry_after_seconds(value), 0)
 
 
 class RequestRetryTest(unittest.TestCase):
